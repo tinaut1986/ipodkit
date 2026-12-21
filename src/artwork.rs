@@ -117,7 +117,12 @@ impl ArtworkDb {
 
     /// Formats, with their dimensions and file taken from an existing image.
     pub fn formats(&self) -> Result<Vec<Format>> {
-        let sample = self.images().first().ok_or_else(|| Error::Format("ArtworkDB has no reference images".into()))?;
+        // Emptying a library removes every mhii from ArtworkDB. Fall back to a
+        // numeric nano 6G template so the first new cover can recreate storage.
+        let sample = match self.images().first() {
+            Some(image) => image.clone(),
+            None => Chunk::parse(include_bytes!("../assets/nano6_artwork_mhii_template.bin"), 0)?.0,
+        };
         let mut out = Vec::new();
         for mhif in self.list(3).unwrap_or(&[]) {
             let id = mhif.header_u32(0x10).unwrap_or(0);
@@ -145,7 +150,10 @@ impl ArtworkDb {
         let img = image::load_from_memory(source).map_err(|e| Error::Format(format!("invalid image: {e}")))?;
         let formats = self.formats()?;
         let id = self.next_id();
-        let mut mhii = self.images().first().cloned().ok_or_else(|| Error::Format("no template image".into()))?;
+        let mut mhii = match self.images().first() {
+            Some(image) => image.clone(),
+            None => Chunk::parse(include_bytes!("../assets/nano6_artwork_mhii_template.bin"), 0)?.0,
+        };
 
         // Write each size at the end of its .ithmb.
         let mut offsets = Vec::new();
@@ -406,5 +414,92 @@ impl crate::Ipod {
         let (width, height, px) = art.read_image(&self.artwork_dir(), image_id, format)?;
         let rgb = rgb565_to_image(width, height, &px).into_raw();
         Ok(Some(Cover { image_id, width, height, rgb }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn empty_artworkdb() -> ArtworkDb {
+        let template = Chunk::parse(include_bytes!("../assets/nano6_artwork_mhii_template.bin"), 0).unwrap().0;
+        let formats = template
+            .children()
+            .iter()
+            .filter_map(mhni_of)
+            .map(|data| {
+                let id = u32_at(data, 0x10);
+                let size = u16_at(data, 0x20) as u32 * u16_at(data, 0x22) as u32 * 2;
+                let mut header = vec![0u8; 0x18];
+                header[0..4].copy_from_slice(b"mhif");
+                header[4..8].copy_from_slice(&0x18u32.to_le_bytes());
+                header[8..12].copy_from_slice(&0x18u32.to_le_bytes());
+                header[0x10..0x14].copy_from_slice(&id.to_le_bytes());
+                header[0x14..0x18].copy_from_slice(&size.to_le_bytes());
+                Chunk { tag: *b"mhif", header, body: Body::Leaf(Vec::new()) }
+            })
+            .collect();
+
+        let mut mhli_header = vec![0u8; 0x0c];
+        mhli_header[0..4].copy_from_slice(b"mhli");
+        mhli_header[4..8].copy_from_slice(&0x0cu32.to_le_bytes());
+        let mhli = Chunk { tag: *b"mhli", header: mhli_header, body: Body::List(Vec::new()) };
+
+        let mut mhlf_header = vec![0u8; 0x0c];
+        mhlf_header[0..4].copy_from_slice(b"mhlf");
+        mhlf_header[4..8].copy_from_slice(&0x0cu32.to_le_bytes());
+        let mhlf = Chunk { tag: *b"mhlf", header: mhlf_header, body: Body::List(formats) };
+
+        let dataset = |kind: u32, list: Chunk| {
+            let mut header = vec![0u8; 0x14];
+            header[0..4].copy_from_slice(b"mhsd");
+            header[4..8].copy_from_slice(&0x14u32.to_le_bytes());
+            header[12..16].copy_from_slice(&kind.to_le_bytes());
+            Chunk { tag: *b"mhsd", header, body: Body::Children(vec![list]) }
+        };
+
+        let mut header = vec![0u8; 0x20];
+        header[0..4].copy_from_slice(b"mhfd");
+        header[4..8].copy_from_slice(&0x20u32.to_le_bytes());
+        header[0x1c..0x20].copy_from_slice(&1u32.to_le_bytes());
+        ArtworkDb { header, datasets: vec![dataset(1, mhli), dataset(3, mhlf)] }
+    }
+
+    #[test]
+    fn add_image_bootstraps_empty_artworkdb() {
+        let mut art = empty_artworkdb();
+        assert!(art.images().is_empty());
+        assert!(!art.formats().unwrap().is_empty());
+
+        let source_image = image::DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, image::Rgb([30, 120, 220])));
+        let mut jpeg = Vec::new();
+        source_image
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ipodkit-artwork-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let id = art.add_image(&dir, 0x1234, &jpeg).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(art.images().len(), 1);
+
+        let saved = ArtworkDb::parse(&art.to_bytes()).unwrap();
+        assert_eq!(saved.images().len(), 1);
+        let saved_formats = saved.formats().unwrap();
+        assert!(!saved_formats.is_empty());
+        for format in saved_formats {
+            let bytes = std::fs::metadata(dir.join(format.file)).unwrap().len();
+            assert_eq!(bytes, format.image_size as u64);
+        }
+
+        let image = saved.images()[0].clone();
+        let format = image.children().iter().filter_map(mhni_of).next().unwrap();
+        let (width, height, pixels) = saved.read_image(&dir, id, u32_at(format, 0x10)).unwrap();
+        assert_eq!(pixels.len(), (width * height * 2) as usize);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
