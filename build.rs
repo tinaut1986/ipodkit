@@ -18,6 +18,9 @@ fn main() {
         b.flag(format!("/FI{}", compat.display()));
     } else {
         b.flag("-include").flag(compat.to_str().unwrap());
+        // The code relies on signed overflow wrapping around: without this, GCC and Clang
+        // optimize it into something that writes wrong signatures.
+        b.flag("-fwrapv");
     }
     b.compile("hashab");
 
