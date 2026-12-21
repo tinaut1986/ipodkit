@@ -14,6 +14,7 @@ pub mod add;
 pub mod artwork;
 pub mod audio;
 pub mod batch;
+mod blank;
 pub mod cbk;
 pub mod check;
 pub mod device;

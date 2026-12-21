@@ -2,7 +2,8 @@
 //!
 //! Both databases are kept consistent: the mhit's `dbid` is the `item` `pid`.
 //! Whatever we do not know how to interpret is copied from an existing track of the same
-//! kind (the template), with its statistics, artwork and gapless data reset.
+//! kind (the template), with its statistics, artwork and gapless data reset. In an empty
+//! library the template is a blank one (see [`crate::blank`]).
 
 use crate::audio::{AudioKind, MediaKind, TrackInfo};
 use crate::tree::{Body, Chunk};
@@ -179,7 +180,8 @@ impl Ipod {
         let track_pid = new_pid(&mut pids_used);
 
         // --- template: a track of the same kind, preferably unplayed; if there is none of
-        //     that kind, any audio track, fixing whatever depends on the kind ---
+        //     that kind, any audio track, fixing whatever depends on the kind; if there are no
+        //     audio tracks, a blank one ---
         let marker = info.kind.marker();
         let (template, same_type) = {
             let tracks = dataset_list(&mut db, 1).ok_or_else(|| Error::Format("no track list".into()))?;
@@ -192,21 +194,25 @@ impl Ipod {
             let alac = info.kind == AudioKind::Alac;
             match pick(&|t| hu32(t, 0x18) == marker && lossless(t) == alac) {
                 Some(t) => (t, true),
-                None => (
-                    pick(&|t| hu32(t, 0xD0) == 1)
-                        .ok_or_else(|| Error::Format("no audio track available to use as a template".into()))?,
-                    false,
-                ),
+                None => (pick(&|t| hu32(t, 0xD0) == 1).unwrap_or_else(crate::blank::track), false),
             }
         };
         let template_pid = hu64(&template, 0x70) as i64;
         // Kind description (mhod 6): the template's if it is the same kind; otherwise, in the
-        // template's language (Spanish descriptions start with "Archivo").
+        // template's language (Spanish descriptions start with "Archivo"). A blank template has
+        // none: the language is that of the descriptions the iPod already knows.
         let template_kind = template.children().iter().find(|m| mhod_type(m) == 6).cloned();
         let kind_name: Option<String> = if same_type {
             None
         } else {
-            let spanish = template_kind.as_ref().and_then(mhod_text).is_none_or(|s| s.starts_with("Archivo"));
+            let spanish = match template_kind.as_ref().and_then(mhod_text) {
+                Some(s) => s.starts_with("Archivo"),
+                None => Connection::open(self.itlp_dir().join("Library.itdb"))?.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM location_kind_map WHERE kind LIKE 'Archivo%')",
+                    [],
+                    |r| r.get(0),
+                )?,
+            };
             Some(info.kind.kind_name(spanish).to_owned())
         };
 
@@ -351,9 +357,8 @@ impl Ipod {
         for kind in [2, 3] {
             let Some(lists) = dataset_list(&mut db, kind) else { continue };
             let Some(master) = lists.iter_mut().find(|p| p.header.get(0x14) == Some(&1)) else { continue };
-            let Some(mut ip) = master.children().iter().find(|c| &c.tag == b"mhip").cloned() else {
-                continue;
-            };
+            let mut ip =
+                master.children().iter().find(|c| &c.tag == b"mhip").cloned().unwrap_or_else(crate::blank::playlist_item);
             set_u32(&mut ip, 0x14, mhip_id);
             set_u32(&mut ip, 0x18, track_id);
             set_u32(&mut ip, 0x1C, mac_now);
@@ -644,7 +649,7 @@ pub(crate) struct AlbumArtist {
 }
 
 /// Looks up the album (by name and album artist) and the album artist in iTunesCDB, and
-/// creates any that are missing by cloning the first one in their list. `track_pid` becomes
+/// creates any that are missing by cloning the first one in their list (or a blank one). `track_pid` becomes
 /// the artwork track of a new album (mhia 0x20).
 ///
 /// Podcasts do not share albums with music: the iPod counts every track in a podcast's
@@ -687,7 +692,7 @@ pub(crate) fn find_or_create_album_artist(
     if album_is_new {
         let (id, pid) = (new_id(), new_pid());
         let albums = dataset_list(db, 4).ok_or_else(|| Error::Format("no album list".into()))?;
-        let mut a = albums.first().cloned().ok_or_else(|| Error::Format("no template album".into()))?;
+        let mut a = albums.first().cloned().unwrap_or_else(crate::blank::album);
         set_u32(&mut a, 0x10, id);
         set_u64(&mut a, 0x14, pid);
         set_u64(&mut a, 0x20, track_pid);
@@ -702,7 +707,7 @@ pub(crate) fn find_or_create_album_artist(
     if artist_is_new {
         let (id, pid) = (new_id(), new_pid());
         let artists = dataset_list(db, 8).ok_or_else(|| Error::Format("no artist list".into()))?;
-        let mut a = artists.first().cloned().ok_or_else(|| Error::Format("no template artist".into()))?;
+        let mut a = artists.first().cloned().unwrap_or_else(crate::blank::artist);
         set_u32(&mut a, 0x10, id);
         set_u64(&mut a, 0x14, pid);
         a.body = Body::Children(vec![mhod_string(300, album_artist), mhod_string(301, album_artist)]);

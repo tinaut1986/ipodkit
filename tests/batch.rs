@@ -1,8 +1,10 @@
 //! Batches on a copy of the real database (testdata/, not in git).
 
 use ipodkit::audio::TrackInfo;
+use ipodkit::check::RepairOptions;
 use ipodkit::edit::TrackEdit;
 use ipodkit::ffi::*;
+use ipodkit::smart::{NumField, NumOp, Rule, SmartRules};
 use ipodkit::{hashab, Ipod};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -241,4 +243,56 @@ fn batch_from_c() {
         ipodkit_close(h);
     }
     check(&f.ipod);
+}
+
+#[test]
+fn empties_the_library_and_fills_it_again() {
+    let Some(f) = fixture("empty") else { return };
+    let ipod = &f.ipod;
+    // The test database has unused covers: without them, no cover is left either.
+    ipod.repair(&RepairOptions::default(), RND).unwrap();
+    let list = ipod.create_playlist("Regular", RND).unwrap();
+    let rules = SmartRules { rules: vec![Rule::Number { field: NumField::Year, op: NumOp::GreaterThan, value: 1900 }], ..Default::default() };
+    let smart = ipod.create_smart_playlist("Smart", &rules, RND).unwrap();
+    assert!(!ipod.find_playlist("Smart").unwrap().tracks.is_empty());
+
+    // Remove every track, with a smart playlist to refresh.
+    let b = ipod.batch().unwrap();
+    for t in ipod.database().unwrap().tracks {
+        b.remove_track(t.dbid, RND).unwrap();
+    }
+    assert_eq!(b.refresh_smart_playlists(RND).unwrap(), vec![(smart, 0)]);
+    b.commit().unwrap();
+    assert!(ipod.database().unwrap().tracks.is_empty());
+    assert_eq!(music_files(ipod), 0);
+    assert_eq!(ipod.smart_rules(smart).unwrap(), rules);
+    assert!(ipod.playlists().unwrap().iter().all(|p| p.tracks.is_empty()));
+    check(ipod);
+    assert_eq!(ipod.check().unwrap(), vec![]);
+
+    // Add the first tracks again, of every kind.
+    let b = ipod.batch().unwrap();
+    let mut pids = Vec::new();
+    for (i, file) in ["sleep_away.m4a", "sleep_away.mp3", "sleep_away_alac.m4a"].into_iter().enumerate() {
+        let path = mp3().with_file_name(file);
+        let mut info = TrackInfo::from_file(&path).unwrap();
+        info.title = format!("Track {i}");
+        info.year = 2004;
+        pids.push(b.add_track(&path, &info, RND).unwrap().pid as u64);
+    }
+    b.add_to_playlist(list, &pids[..1], RND).unwrap();
+    assert_eq!(b.refresh_smart_playlists(RND).unwrap(), vec![(smart, 3)]);
+    b.commit().unwrap();
+    let db = ipod.database().unwrap();
+    assert_eq!(db.tracks.len(), 3);
+    assert_eq!((db.albums.len(), db.artists.len()), (1, 1));
+    let lists = ipod.playlists().unwrap();
+    assert_eq!(lists.iter().find(|p| p.is_master).unwrap().tracks, pids);
+    assert_eq!(ipod.find_playlist("Regular").unwrap().tracks, pids[..1]);
+    assert_eq!(ipod.find_playlist("Smart").unwrap().tracks, pids);
+    for &p in &pids {
+        assert!(ipod.track_artwork(p, 0).unwrap().is_some());
+    }
+    check(ipod);
+    assert_eq!(ipod.check().unwrap(), vec![]);
 }

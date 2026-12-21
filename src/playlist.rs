@@ -91,7 +91,7 @@ impl MhipMaker {
             .flat_map(|d| d.children().iter().flat_map(|l| l.children()))
             .map(|t| (hu64(t, 0x70), hu32(t, 0x10)))
             .collect();
-        // mhip template: one from the master playlist.
+        // mhip template: one from the master playlist (blank if it has no songs).
         let template = db
             .datasets
             .iter()
@@ -99,7 +99,7 @@ impl MhipMaker {
             .flat_map(|d| d.children().iter().flat_map(|l| l.children()))
             .filter(|p| is_master(p))
             .find_map(|p| p.children().iter().find(|c| &c.tag == b"mhip").cloned())
-            .ok_or_else(|| Error::Format("the master playlist has no songs to use as a template".into()))?;
+            .unwrap_or_else(crate::blank::playlist_item);
         let (next_id, next_pos) = scan_ids(db);
         Ok(MhipMaker { template, track_ids, next_id, next_pos, mac })
     }
